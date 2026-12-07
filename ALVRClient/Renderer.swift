@@ -795,6 +795,8 @@ class Renderer {
         // the in-between.
         let holdBackFor: FrameExtrapolation? = ALVRClientApp.gStore.settings.frameInterpolation && EventHandler.shared.lastQueuedFrame != nil
             ? EventHandler.shared.frameExtrapolation : nil
+        // The display this pick is for (the interpolation buffer's clock).
+        let pickVsync = LayerRenderer.Clock.Instant.epoch.duration(to: timing.presentationTime).timeInterval
         while true {
             sched_yield()
             
@@ -815,7 +817,7 @@ class Renderer {
             }
             var heldBack = false
             if let holdBackFor, let next = EventHandler.shared.frameQueue.first,
-               holdBackFor.shouldHoldBack(timestamp: next.timestamp, queuedTime: next.queuedTime) {
+               holdBackFor.shouldHoldBack(timestamp: next.timestamp, queuedTime: next.queuedTime, vsync: pickVsync) {
                 heldBack = true
                 queuedFrame = nil
             } else {
@@ -1101,7 +1103,8 @@ class Renderer {
                     // only for frames without it.
                     if streamerChoice,
                        let choice = frameExtrapolation.streamerChoice(timestamp: queuedFrame.timestamp,
-                                                                      previousTimestamp: previousTimestamp) {
+                                                                      previousTimestamp: previousTimestamp,
+                                                                      alpha: uniform.alpha) {
                         uniform.blendPrevious = blendWithPrevious ? 2 : 3
                         frameInterpolationSelection = choice
                     } else if select,

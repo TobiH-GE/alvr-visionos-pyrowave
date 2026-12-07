@@ -135,10 +135,15 @@ final class FrameExtrapolation {
     // Source intervals longer than this many display periods count as a slow stream.
     private static let slowStreamFactor = 1.4
     // Interpolation: how far a frame shown once more because the next one is late (it missed its
-    // pickup) may be carried forward on the content clock. 0.5 = the full display period at 45 fps
-    // on 90 Hz; it was 0.25, which made the content step 0.25 / 0.7 / 0.3 frames around each late
-    // frame instead of 0.5 each (recording 2026-10-08, two frames 5 ms late).
-    private static let maxLateAlpha = 0.5
+    // pickup) may be carried forward on the content clock, in source intervals (setting
+    // "Late Frames: Carry Motion Forward", GlobalSettings.frameInterpolationMaxLate). 0.5 = the
+    // full display period at 45 fps on 90 Hz; it was 0.25, which made the content step 0.25 / 0.7 /
+    // 0.3 frames around each late frame instead of 0.5 each (recording 2026-10-08, two frames 5 ms
+    // late). Beyond the limit the content stands until the next frame: with 0.5 a frame the game
+    // did not deliver at all (a 2 interval gap) shows as two displays standing and a jump.
+    private static var maxLateAlpha: Double {
+        Double(min(max(ALVRClientApp.gStore.settings.frameInterpolationMaxLate, 0.5), 2.0))
+    }
     private static let warpIterations: Int32 = 3
     // Finest level searched: 1 = cells of 16x16 picture pixels. Level 0 (8x8) cost 11-19 ms of GPU per
     // frame on the headset at 4864x1728 (2026-10-07) and the offline bench shows it adds almost
@@ -203,18 +208,21 @@ final class FrameExtrapolation {
     // The streamer's motion choice (PyroWaveStripes::MotionChoiceMagic, setting "Interpolation:
     // Motion Choice from Streamer"), written by the network thread straight into shared memory the
     // renderer reads in place of the selection texture: per FX_SELECT_BLOCK block, 0 the field,
-    // 1 head rotation only, 2 none, as a half float in .r. Three slots, like the vectors.
+    // 1 head rotation only, 2 none, as a half float in .r. Six slots: the choices of three frames,
+    // one each or, with the streamer's frame generation 3x, two (one per in-between, told apart by
+    // MotionHeader::between).
     private var choiceTextures: [MTLTexture] = []
     private var choiceBuffers: [MTLBuffer] = []
     private var choiceRowHalves = 0
     private var choiceNext = 0
     private var choiceSlot = 0
     private var choiceTimestamp: UInt64 = 0
+    private var choiceBetween = 0
     private var choiceRowsReceived: [Bool] = []
     private var choiceRowCount = 0
     private var choiceMismatchLogged = false
     // Under lock: the complete choices, newest last.
-    private var choicesComplete: [(timestamp: UInt64, reference: UInt64, slot: Int)] = []
+    private var choicesComplete: [(timestamp: UInt64, reference: UInt64, slot: Int, between: Int)] = []
     private var serverUploadBuffers: [MTLBuffer] = []
     private var serverUploadRowFloats = 0
     private var serverUploadCurrent = 0
@@ -243,6 +251,23 @@ final class FrameExtrapolation {
     private var contentLag = 0.0
     private var contentLagJumps = 0
     private var contentLagJumpSide = 0
+    // Interpolation buffer (GlobalSettings.frameInterpolationBuffer): the content clock runs this
+    // much later (seconds), and a new frame whose first display would come before its first
+    // in-between is held back, so a frame up to that late still gets its in-betweens instead of the
+    // previous one being carried forward ("move"). Auto: from how late the frames came (lateness =
+    // lag at availability minus the smoothed lag), the last kBufferWindow frames.
+    private var buffer = 0.0
+    private var lateness: [Double] = []
+    private var latenessNext = 0
+    private static let kBufferWindow = 150
+    private static let kBufferMax = 0.012
+    // The frames' interval (seconds), from the newest field used.
+    private var frameInterval = 1.0 / 45.0
+    // Per 5 s for the log: frames held back by the buffer, displays carried forward (late).
+    private var bufferHolds = 0
+    private var bufferMoves = 0
+    private var bufferDisplays = 0
+    private var bufferReportAt = 0.0
     let idleTexture: MTLTexture
 
     // "Choose motion per pixel" (render thread only): the choice per 4x4 pixels for the frame shown,
@@ -371,7 +396,7 @@ final class FrameExtrapolation {
         let choiceWidth = (width + block - 1) / block, choiceHeight = (height + block - 1) / block
         let choiceAlignment = device.minimumLinearTextureAlignment(for: .rg16Float)
         let choiceRowBytes = (choiceWidth * 4 + choiceAlignment - 1) / choiceAlignment * choiceAlignment
-        for i in 0..<3 {
+        for i in 0..<6 {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg16Float, width: choiceWidth, height: choiceHeight, mipmapped: false)
             d.usage = [.shaderRead]
             d.storageMode = .shared
@@ -433,35 +458,8 @@ final class FrameExtrapolation {
                                                 cellPixels: Float(Self.cellPixels), cellsPerEye: Int32(cellsPerEye),
                                                 gridRows: Int32(gridRows), iterations: Self.warpIterations, blendPrevious: 0)
         return lock.withLock {
-            let shownAt: Double
-            if let first = firstShown[timestamp] {
-                shownAt = first
-            } else {
-                firstShown[timestamp] = vsync
-                // How long after its timestamp a frame is first shown, smoothed: the base of the content
-                // clock below. Outliers (a stall, a new stream) are limited to 2 ms per frame.
-                let lag = vsync - Double(timestamp) / 1e9
-                if lag > 0, lag < 0.5 {
-                    // Three frames in a row more than 8 ms off the same way: the pipeline's delay
-                    // changed (a stall, a reconnect), so the clock jumps there. Catching up at 2 ms
-                    // per frame left every display moved by a whole interval (alpha -1) for a
-                    // quarter of a second, which doubled every error of the field (2026-10-12).
-                    let off = lag - contentLag
-                    let side = abs(off) > 0.008 ? (off > 0 ? 1 : -1) : 0
-                    contentLagJumps = side != 0 && side == contentLagJumpSide ? contentLagJumps + 1 : (side != 0 ? 1 : 0)
-                    contentLagJumpSide = side
-                    if contentLag == 0 || contentLagJumps >= 3 {
-                        contentLag = lag
-                        contentLagJumps = 0
-                    } else {
-                        contentLag += 0.1 * min(max(off, -0.02), 0.02)
-                    }
-                }
-                if firstShown.count > 16, let oldest = firstShown.keys.min() {
-                    firstShown.removeValue(forKey: oldest)
-                }
-                shownAt = vsync
-            }
+            // (First display, or first availability when the buffer held the frame back.)
+            noteFirstShown(timestamp: timestamp, vsync: vsync)
             // "Predict with Streamer Vectors": the content clock runs with the frames' first display,
             // so a frame is first shown as decoded, and once it is behind the clock (its repeat) it
             // moves forward along the next frame's field, which the streamer's vectors bring before
@@ -487,6 +485,7 @@ final class FrameExtrapolation {
                 return (idleTexture, uniform, 0)
             }
             let interval = Double(field.timestamp - field.previousTimestamp) / 1e9
+            frameInterval = interval
             // The content shown runs on a clock that advances by exactly one display period per
             // display, one source interval minus one display period behind the frames' smoothed
             // first display: on its first display a frame is (interval - period) / interval back
@@ -495,10 +494,15 @@ final class FrameExtrapolation {
             // 50 Hz flicker), which the per-frame formula before did not (it wobbled).
             // Predicting: no extra period; a frame whose next field is not in yet is extrapolated
             // along its own.
-            let contentTime = predict ? vsync - contentLag : vsync - contentLag - interval + displayPeriod
+            // Interpolating, the buffer delays the clock further (a frame that would come before
+            // its first in-between was held back in shouldHoldBack).
+            let contentTime = predict ? vsync - contentLag : vsync - contentLag - buffer - interval + displayPeriod
             // Predicting, a frame ahead of the clock is shown as decoded: blending it back cost 6-7 ms
             // of GPU per display with HEVC (2026-10-15) and only added latency.
             let alpha = max(predict ? 0 : -1, min(Self.maxLateAlpha, (contentTime - Double(timestamp) / 1e9) / interval))
+            if !predict {
+                noteBufferDisplay(vsync: vsync, moved: alpha > 0.1)
+            }
             // A frame's second display lands within a few hundredths of 0 (the content clock is
             // smoothed); moving it by that is under a pixel or two but ran the interpolation path
             // on every display instead of every second one (2026-10-09: 445 of 450 displays
@@ -573,7 +577,10 @@ final class FrameExtrapolation {
     // frame has waited less than a display period, or for the streamer's vectors 90 % of the
     // frames' interval, as long as the streamer used to hold the frame for them: the renderer then
     // shows the current frame once more instead (counted as held back).
-    func shouldHoldBack(timestamp: UInt64, queuedTime: Double) -> Bool {
+    // vsync: the display this pick is for. Also holds a frame back for the interpolation buffer: one
+    // whose first display would come before its first in-between (alpha at most -0.9) waits while the
+    // current frame is shown once more, at most the buffer plus a display period.
+    func shouldHoldBack(timestamp: UInt64, queuedTime: Double, vsync: Double) -> Bool {
         // Predicting, a new frame is shown as decoded on its first display: nothing to wait for.
         if ALVRClientApp.gStore.settings.frameInterpolationPredict {
             return false
@@ -586,11 +593,115 @@ final class FrameExtrapolation {
             let streamerSends = serverMotionTimestamp != 0 && timestamp >= serverMotionTimestamp
                 && timestamp - serverMotionTimestamp < 500_000_000
             let limit = streamerSends ? max(displayPeriod, 0.9 * min(serverMotionInterval, 0.1)) : displayPeriod
-            if let field = fields.first(where: { $0.timestamp == timestamp }) {
-                return !field.ready && now - queuedTime < limit
+            guard let field = fields.first(where: { $0.timestamp == timestamp }) else {
+                // Not begun to arrive: a frame newer than the last one with vectors.
+                return streamerSends && timestamp > serverMotionTimestamp && now - queuedTime < limit
             }
-            // Not begun to arrive: a frame newer than the last one with vectors.
-            return streamerSends && timestamp > serverMotionTimestamp && now - queuedTime < limit
+            if !field.ready {
+                return now - queuedTime < limit
+            }
+            // Ready: from here on the frame counts as available (its lag for the content clock).
+            guard field.timestamp > field.previousTimestamp else {
+                return false
+            }
+            noteFirstShown(timestamp: timestamp, vsync: vsync)
+            guard buffer > 0.0005, let available = firstShown[timestamp], vsync - available < buffer + displayPeriod * 0.5 else {
+                return false
+            }
+            let interval = Double(field.timestamp - field.previousTimestamp) / 1e9
+            frameInterval = interval
+            let contentTime = vsync - contentLag - buffer - interval + displayPeriod
+            let alpha = (contentTime - Double(timestamp) / 1e9) / interval
+            if alpha <= -0.9 {
+                if vsync != lastHoldVsync {
+                    lastHoldVsync = vsync
+                    bufferHolds += 1
+                }
+                return true
+            }
+            return false
+        }
+    }
+    private var lastHoldVsync = 0.0
+
+    // Lock held. A frame's first display (or, with the buffer, first availability): how long after
+    // its timestamp, smoothed, is the base of the content clock (renderState). Outliers (a stall, a
+    // new stream) are limited to 2 ms per frame. Also its lateness for the automatic buffer.
+    private func noteFirstShown(timestamp: UInt64, vsync: Double) {
+        guard firstShown[timestamp] == nil else {
+            return
+        }
+        firstShown[timestamp] = vsync
+        let lag = vsync - Double(timestamp) / 1e9
+        if lag > 0, lag < 0.5 {
+            // Three frames in a row more than 8 ms off the same way: the pipeline's delay
+            // changed (a stall, a reconnect), so the clock jumps there. Catching up at 2 ms
+            // per frame left every display moved by a whole interval (alpha -1) for a
+            // quarter of a second, which doubled every error of the field (2026-10-12).
+            let off = lag - contentLag
+            let side = abs(off) > 0.008 ? (off > 0 ? 1 : -1) : 0
+            contentLagJumps = side != 0 && side == contentLagJumpSide ? contentLagJumps + 1 : (side != 0 ? 1 : 0)
+            contentLagJumpSide = side
+            if contentLag == 0 || contentLagJumps >= 3 {
+                contentLag = lag
+                contentLagJumps = 0
+            } else {
+                contentLag += 0.1 * min(max(off, -0.02), 0.02)
+                updateBuffer(lateness: off)
+            }
+        }
+        if firstShown.count > 16, let oldest = firstShown.keys.min() {
+            firstShown.removeValue(forKey: oldest)
+        }
+    }
+
+    // Lock held. The buffer per GlobalSettings.frameInterpolationBuffer: < 0 automatic, 0 off,
+    // else fixed milliseconds. Automatic: the previous frame is carried forward ("move") when the
+    // next one comes later than the clock by more than the buffer plus a tenth of the interval
+    // (renderState shows |alpha| <= 0.1 as decoded), so the buffer is the 98th percentile of the
+    // lateness minus that; up at once, down by 2 % per frame, at most kBufferMax.
+    private func updateBuffer(lateness off: Double) {
+        let value = min(max(off, -0.05), 0.05)
+        if lateness.count < Self.kBufferWindow {
+            lateness.append(value)
+        } else {
+            lateness[latenessNext] = value
+            latenessNext = (latenessNext + 1) % Self.kBufferWindow
+        }
+        let setting = Double(ALVRClientApp.gStore.settings.frameInterpolationBuffer)
+        if setting >= 0 {
+            buffer = min(setting, 20) / 1000
+            return
+        }
+        guard lateness.count >= 30 else {
+            return
+        }
+        let sorted = lateness.sorted()
+        let p98 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.98))]
+        let target = min(max(p98 - 0.1 * frameInterval, 0), Self.kBufferMax)
+        buffer = target > buffer ? target : buffer + 0.02 * (target - buffer)
+    }
+
+    // Lock held. Per interpolated display; every 5 s a log line with the buffer.
+    private func noteBufferDisplay(vsync: Double, moved: Bool) {
+        bufferDisplays += 1
+        if moved {
+            bufferMoves += 1
+        }
+        if bufferReportAt == 0 {
+            bufferReportAt = vsync + 5
+        } else if vsync >= bufferReportAt {
+            let sorted = lateness.sorted()
+            let p50 = sorted.isEmpty ? 0 : sorted[sorted.count / 2]
+            let p98 = sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.98))]
+            let setting = ALVRClientApp.gStore.settings.frameInterpolationBuffer
+            pyroLog(String(format: "Interpolation buffer: %.1f ms (%@), frame lateness p50 %.1f p98 %.1f ms over %d frames, interval %.1f ms; last 5 s: %d of %d displays carried forward (late), %d holds",
+                           buffer * 1000, setting < 0 ? "auto" : (setting == 0 ? "off" : "fixed"), p50 * 1000, p98 * 1000,
+                           lateness.count, frameInterval * 1000, bufferMoves, bufferDisplays, bufferHolds))
+            bufferMoves = 0
+            bufferDisplays = 0
+            bufferHolds = 0
+            bufferReportAt = vsync + 5
         }
     }
 
@@ -942,6 +1053,10 @@ final class FrameExtrapolation {
         let reference = UInt64(littleEndian: packet.loadUnaligned(fromByteOffset: h + 8, as: UInt64.self))
         let gridWidth = u16(h + 16), gridHeight = u16(h + 18), block = u16(h + 20)
         let firstRow = u16(h + 22), rows = u16(h + 24)
+        // The in-between this choice was made for: its distance from the newer frame in 1/256 of
+        // the frame interval, 0 the middle (the only choice of a frame; streamers before
+        // 2026-11-16 send 0). Frame generation 3x sends 171 and 85, one after the other.
+        let between = u16(h + 26)
         guard gridWidth == texture.width, gridHeight == texture.height, block == Int(FX_SELECT_BLOCK) else {
             if !choiceMismatchLogged {
                 choiceMismatchLogged = true
@@ -951,9 +1066,11 @@ final class FrameExtrapolation {
         }
         let rowBytes = (gridWidth + 3) / 4
         guard firstRow + rows <= gridHeight, version == 2 || packet.count >= prefixBytes + headerBytes + rows * rowBytes else { return }
-        if choiceTimestamp != timestamp {
-            // A new frame: take the next slot, and forget a complete choice that still names it.
+        if choiceTimestamp != timestamp || choiceBetween != between {
+            // A new frame, or its next choice: take the next slot, and forget a complete choice
+            // that still names it.
             choiceTimestamp = timestamp
+            choiceBetween = between
             choiceSlot = choiceNext
             choiceNext = (choiceNext + 1) % choiceTextures.count
             choiceRowsReceived = [Bool](repeating: false, count: gridHeight)
@@ -1002,7 +1119,7 @@ final class FrameExtrapolation {
         if choiceRowCount == gridHeight {
             let slot = choiceSlot
             lock.withLock {
-                choicesComplete.append((timestamp, reference, slot))
+                choicesComplete.append((timestamp, reference, slot, between))
                 if choicesComplete.count > choiceTextures.count {
                     choicesComplete.removeFirst()
                 }
@@ -1019,11 +1136,16 @@ final class FrameExtrapolation {
         }
     }
 
-    // Render thread: the streamer's motion choice for the in-betweens of the frame at timestamp
-    // after previousTimestamp, if it has fully arrived; it replaces selection(...) then.
-    func streamerChoice(timestamp: UInt64, previousTimestamp: UInt64) -> MTLTexture? {
+    // Render thread: the streamer's motion choice for the in-between of the frame at timestamp
+    // after previousTimestamp that is shown alpha of the interval from it, if it has fully
+    // arrived; it replaces selection(...) then. With two choices for the frame (frame generation
+    // 3x) the one made nearest to that in-between.
+    func streamerChoice(timestamp: UInt64, previousTimestamp: UInt64, alpha: Float = -0.5) -> MTLTexture? {
         lock.withLock {
-            choicesComplete.last(where: { $0.timestamp == timestamp && $0.reference == previousTimestamp })
+            let wanted = min(abs(alpha), 1) * 256
+            func distance(_ between: Int) -> Float { abs(Float(between == 0 ? 128 : between) - wanted) }
+            return choicesComplete.filter { $0.timestamp == timestamp && $0.reference == previousTimestamp }
+                .min(by: { distance($0.between) < distance($1.between) })
                 .map { choiceTextures[$0.slot] }
         }
     }

@@ -584,7 +584,9 @@ struct VideoHandler {
                 pointer.advanced(by: offset + 3).pointee = UInt8((index.payloadSize      ) & 0xFF)
                 offset += 4
                 
-                pointer.advanced(by: offset).update(from: bytes.advanced(by: index.payloadStartOffset), count: blockBufferSize - offset)
+                // Only this NAL unit: the rest of the buffer, as before, copied every later unit again
+                // and read past the end of `bytes` by one byte per 3-byte start code.
+                pointer.advanced(by: offset).update(from: bytes.advanced(by: index.payloadStartOffset), count: index.payloadSize)
                 offset += index.payloadSize
             }
         }
@@ -1050,9 +1052,11 @@ struct VideoHandler {
 
         refreshRate = Float(streamFPS) ?? streamRateForDefault ?? defaultRefreshRate
         // A stream below 60 fps (45 for Frame Interpolation) is shown at a multiple of its rate:
-        // visionOS has no 45 Hz mode, and each frame is then shown a whole number of times.
+        // visionOS has no 45 Hz mode, and each frame is then shown a whole number of times. The
+        // smallest multiple from 80 Hz up: 45 -> 90 and 50 -> 100 as before, 30 -> 90 and
+        // 33.3 -> 100 (three displays per frame; twice 30 would be 60 Hz).
         if refreshRate > 0 && refreshRate < 60 {
-            refreshRate *= (60 / refreshRate).rounded(.up)
+            refreshRate *= (80 / refreshRate).rounded(.up)
         }
 
         pyroLog("Setting refresh rate preference to: \(refreshRate)")

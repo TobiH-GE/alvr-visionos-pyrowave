@@ -83,6 +83,18 @@ struct GlobalSettings: Codable {
     // 3 and 2x2 cost about a fifth of 7 and 3x3 and looked the same on the recordings (2026-10-09).
     var frameInterpolationSelectCandidates: Float = 3
     var frameInterpolationSelectGrid: Float = 2
+    // Frame interpolation: how far a frame is carried forward along its motion while the next one
+    // is late, in source frames (FrameExtrapolation.maxLateAlpha), 0.5 to 2. 0.5 covers frames a
+    // few milliseconds late; 1 to 1.5 also a frame the game did not deliver, at the price of more
+    // guessed motion.
+    var frameInterpolationMaxLate: Float = 0.5
+    // Frame interpolation: how much later the content runs so that a frame arriving late still gets
+    // its in-betweens instead of the previous one being carried forward (FrameExtrapolation.buffer).
+    // -1 automatic (from how late the frames come, up to 12 ms), 0 off, else milliseconds.
+    // Off by default: at 3x (2026-12-07) Auto held ~10 ms and the jerks on pans stayed; the frames
+    // were not late, their timestamps were 20/30/40 ms apart instead of 30 (head poses picked
+    // unevenly), which no buffer fixes. To measure and fix first, then try the buffer again.
+    var frameInterpolationBuffer: Float = 0
     // Frame interpolation: take the per-block motion choice the streamer makes on the original frames
     // (its setting "Send motion choice") instead of choosing on the headset's GPU. For frames it has
     // not come for, the choice here applies if on.
@@ -100,6 +112,7 @@ struct GlobalSettings: Codable {
     // ahead): the raw ones, differences of two poses ~11 ms apart, made the predicted pose jitter
     // 0.03-0.08 deg per frame with the head still, 3-5 times the head's own (2026-10-12).
     var smoothHeadPrediction: Bool = true
+    var claimControllerHomeButton: Bool = true
 
     init() {}
     
@@ -142,10 +155,13 @@ struct GlobalSettings: Codable {
         self.frameInterpolationSelect = try container.decodeIfPresent(Bool.self, forKey: .frameInterpolationSelect) ?? self.frameInterpolationSelect
         self.frameInterpolationSelectCandidates = try container.decodeIfPresent(Float.self, forKey: .frameInterpolationSelectCandidates) ?? self.frameInterpolationSelectCandidates
         self.frameInterpolationSelectGrid = try container.decodeIfPresent(Float.self, forKey: .frameInterpolationSelectGrid) ?? self.frameInterpolationSelectGrid
+        self.frameInterpolationMaxLate = try container.decodeIfPresent(Float.self, forKey: .frameInterpolationMaxLate) ?? self.frameInterpolationMaxLate
+        self.frameInterpolationBuffer = try container.decodeIfPresent(Float.self, forKey: .frameInterpolationBuffer) ?? self.frameInterpolationBuffer
         self.frameInterpolationStreamerChoice = try container.decodeIfPresent(Bool.self, forKey: .frameInterpolationStreamerChoice) ?? self.frameInterpolationStreamerChoice
         self.frameInterpolationFillCovered = try container.decodeIfPresent(Bool.self, forKey: .frameInterpolationFillCovered) ?? self.frameInterpolationFillCovered
         self.smoothHeadPrediction = try container.decodeIfPresent(Bool.self, forKey: .smoothHeadPrediction) ?? self.smoothHeadPrediction
         self.frameInterpolationPredict = try container.decodeIfPresent(Bool.self, forKey: .frameInterpolationPredict) ?? self.frameInterpolationPredict
+        self.claimControllerHomeButton = try container.decodeIfPresent(Bool.self, forKey: .claimControllerHomeButton) ?? self.claimControllerHomeButton
     }
 }
 

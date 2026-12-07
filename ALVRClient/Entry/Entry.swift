@@ -125,6 +125,14 @@ struct Entry: View {
                     }
                     .toggleStyle(.switch)
                     
+                    Toggle(isOn: $gStore.settings.claimControllerHomeButton) {
+                        Text("Send the controller PS/Home button to games")
+                    }
+                    .toggleStyle(.switch)
+                    if gStore.settings.claimControllerHomeButton {
+                        ControllerHomeButtonHint()
+                    }
+                    
                     HStack {
                         Text("Stream refresh rate*")
                         Picker("Stream refresh rate", selection: $gStore.settings.streamFPS) {
@@ -444,6 +452,35 @@ struct Entry: View {
                             saveAction()
                         }
 
+                        HStack {
+                            Text("Late Frames: Carry Motion Forward")
+                            Slider(value: $gStore.settings.frameInterpolationMaxLate, in: 0.5...2.0, step: 0.25) {
+                                Text("Late Frames: Carry Motion Forward")
+                            }
+                            .onChange(of: gStore.settings.frameInterpolationMaxLate) {
+                                saveAction()
+                            }
+                            Text(String(format: "%.2f", gStore.settings.frameInterpolationMaxLate))
+                                .frame(width: 50)
+                        }
+                        Text("How far, in frames, the picture keeps moving along its motion while the next frame is late. 0.5 (default): frames a few milliseconds late. 1 to 1.5: also a frame the game did not deliver at all, which otherwise shows as a short stop and a jump; the more, the more motion is guessed (edges where something is uncovered can warp briefly). Frames on time are not affected.")
+                            .font(.system(size: 10))
+
+                        HStack {
+                            Text("Interpolation Buffer")
+                            Slider(value: $gStore.settings.frameInterpolationBuffer, in: -1...15, step: 1) {
+                                Text("Interpolation Buffer")
+                            }
+                            .onChange(of: gStore.settings.frameInterpolationBuffer) {
+                                saveAction()
+                            }
+                            Text(gStore.settings.frameInterpolationBuffer < 0 ? "Auto"
+                                 : (gStore.settings.frameInterpolationBuffer == 0 ? "Off" : String(format: "%.0f ms", gStore.settings.frameInterpolationBuffer)))
+                                .frame(width: 60)
+                        }
+                        Text("Interpolation (not Predict): the picture runs this much later, so a frame that arrives a little late still gets its in-betweens instead of the previous one being carried forward (jerks on pans, more often with 3x). Off (default). Auto: as much as the last frames needed, up to 12 ms, usually 0 when frames arrive on time. Costs that much extra delay of the content; head turns are not delayed. The value in use is in the log every 5 s.")
+                            .font(.system(size: 10))
+
                         Toggle(isOn: $gStore.settings.frameInterpolationSelect) {
                             Text("Interpolation: Choose Motion per Pixel")
                             Text("Once per new frame, every 8x8 pixels take whichever motion makes the two frames agree best on their PyroWave lowpass band (the motion field, head rotation only, none for HUD elements fixed to the view, optionally the neighbour cells' motion), on the headset's GPU. Fixes doubled and torn HUD text.")
@@ -632,5 +669,35 @@ struct Entry: View {
         })
         
         EntryControls(saveAction: saveAction)
+    }
+}
+
+
+/// Explains what the user has to switch in visionOS Settings so the controller Home (PS) button reaches games.
+struct ControllerHomeButtonHint: View {
+    @ObservedObject var status = ControllerHomeButtonStatus.shared
+
+    var body: some View {
+        Group {
+            switch status.state {
+            case .systemHandles:
+                HStack {
+                    Text("visionOS still handles the PS button. Set the controller in-app action to \"Defer to app\".")
+                        .font(.footnote)
+                    Button("Open Settings") {
+                        status.openSettings()
+                    }
+                }
+            case .deliveredToApp:
+                Text("The PS button is sent to games.")
+                    .font(.footnote)
+            case .unknown:
+                EmptyView()
+            }
+        }
+        .task {
+            // Reading the setting needs a connected controller; this stays unknown until one is.
+            status.start()
+        }
     }
 }

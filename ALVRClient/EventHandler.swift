@@ -217,6 +217,12 @@ class EventHandler: ObservableObject {
             // (50 Hz flicker from artificial light). Without it here the streamer's Preferred FPS
             // 50 fell back to 45 ("Chosen refresh rate not supported", 2026-10-09).
             refreshRates.append(50)
+            // 48: the same at 96 Hz. 30, 32 and 33.3: three displays per frame at 90, 96 and
+            // 100 Hz (the streamer's "Frame generation" 3x divides its Preferred FPS by three).
+            refreshRates.append(48)
+            refreshRates.append(30)
+            refreshRates.append(32)
+            refreshRates.append(100.0 / 3.0)
 
             let capabilities = AlvrClientCapabilities(default_view_width: UInt32(renderWidth*2), default_view_height: UInt32(renderHeight*2), refresh_rates: refreshRates, refresh_rates_count: UInt64(refreshRates.count), foveated_encoding: true, encoder_high_profile: true, encoder_10_bits: true, encoder_av1: VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1), encoder_pyrowave: PyroWaveDecoder.isSupported(), prefer_10bit: true, prefer_full_range: true, preferred_encoding_gamma: 1.5, prefer_hdr: false)
             alvr_initialize(/*capabilities=*/capabilities)
